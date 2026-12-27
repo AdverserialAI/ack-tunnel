@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ACK Tunnel · Adverserial AI</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="34" height="34" rx="7" fill="#0f1419" stroke="#26303b" stroke-width="1.5"/>
+          <path d="M18 7L27.5 28H23.2L21.2 23.2H14.8L12.8 28H8.5L18 7ZM19.9 19.6L18 14.7L16.1 19.6H19.9Z" fill="#10b981"/>
+        </svg>
+        <div>
+          <div class="brand-title">ACK Tunnel</div>
+          <div class="brand-sub">by Adverserial AI</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-tab="overview">
+          <span class="nav-dot"></span>Overview
+        </button>
+        <button class="nav-item" data-tab="agents">
+          <span class="nav-dot"></span>Agents
+        </button>
+        <button class="nav-item" data-tab="models">
+          <span class="nav-dot"></span>Models
+        </button>
+        <button class="nav-item" data-tab="usage">
+          <span class="nav-dot"></span>Usage &amp; Receipts
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-dot"></span>Settings
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="pill-small" id="sidebar-os">—</div>
+        <div class="sidebar-meta">Apache-2.0 · Adverserial AI</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">Overview</h1>
+          <div class="topbar-sub" id="page-subtitle">Verified confidential tunnel for Adverserial AI text models</div>
+        </div>
+        <div class="topbar-actions">
+          <div class="status-pill" id="global-status-pill">Checking…</div>
+          <button class="btn btn-primary" id="btn-toggle-tunnel">Start Tunnel</button>
+        </div>
+      </header>
+
+      <div id="banner" class="banner hidden"></div>
+
+      <!-- OVERVIEW -->
+      <section class="tab-panel active" id="tab-overview">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Protection &amp; Attestation</h2>
+              <button class="btn btn-ghost btn-sm" id="btn-reverify">Re-verify now</button>
+            </div>
+            <div id="attest-summary" class="muted-sm">Connecting to hardware verifier…</div>
+            <div id="checks-list" class="checks-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Local API Endpoint</h2>
+              <span class="badge badge-ok" id="local-api-badge">Unavailable</span>
+            </div>
+            <div class="kv-box">
+              <div class="kv-row">
+                <span class="kv-label">Base URL</span>
+                <code class="kv-val" id="local-api-url">http://127.0.0.1:8787/v1</code>
+                <button class="btn btn-ghost btn-xs" data-copy="local-api-url">Copy</button>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Local Token</span>
+                <code class="kv-val" id="local-api-token">••••••••</code>
+                <button class="btn btn-ghost btn-xs" id="btn-reveal-token">Show</button>
+                <button class="btn btn-ghost btn-xs" data-copy-token="1">Copy</button>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">API Key</span>
+                <code class="kv-val" id="overview-key-mask">Not configured</code>
+                <button class="btn btn-ghost btn-xs" id="btn-goto-key">Configure</button>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Default Model</span>
+                <code class="kv-val" id="overview-default-model">adverserial/cyberglm</code>
+              </div>
+            </div>
+            <div class="snippet-tabs">
+              <button class="btn btn-ghost btn-sm" id="btn-show-examples">Local API Code Examples</button>
+              <a class="btn btn-ghost btn-sm" href="https://verify.adverserial.ai" target="_blank" rel="noopener">verify.adverserial.ai ↗</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Detected Coding Agents</h2>
+              <button class="btn btn-ghost btn-sm" data-goto="agents">Manage all →</button>
+            </div>
+            <div id="overview-agents" class="list-stack"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Recent Confidential Requests</h2>
+              <button class="btn btn-ghost btn-sm" data-goto="usage">View all →</button>
+            </div>
+            <div id="overview-usage" class="list-stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- AGENTS -->
+      <section class="tab-panel" id="tab-agents">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Auto-Configure Installed Harnesses</h2>
+              <p class="muted-sm">Every connection backs up your existing config into a reversible journal and registers only Adverserial AI's 3 text-only TEE models (CyberGLM, CyberKimi, CyberSeek).</p>
+            </div>
+            <div class="inline-controls">
+              <label class="field-inline">
+                <span>Default model</span>
+                <select id="agent-default-model"></select>
+              </label>
+              <button class="btn btn-ghost btn-sm" id="btn-refresh-agents">Rescan</button>
+            </div>
+          </div>
+          <div id="agents-grid" class="agents-grid"></div>
+        </div>
+      </section>
+
+      <!-- MODELS -->
+      <section class="tab-panel" id="tab-models">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Adverserial AI Confidential Models</h2>
+              <p class="muted-sm">Text-only models served inside hardware-attested Intel TDX + NVIDIA Confidential Computing enclaves. Pricing reflects Adverserial AI's audited confidential inference rates (+50% markup).</p>
+            </div>
+            <span class="badge badge-ok">Text Only · 3 Models</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Canonical ID</th>
+                  <th>Hardware Enclave</th>
+                  <th>Context / Output</th>
+                  <th>Input / 1M</th>
+                  <th>Output / 1M</th>
+                  <th>Cache Read / 1M</th>
+                  <th>Default</th>
+                </tr>
+              </thead>
+              <tbody id="models-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- USAGE & RECEIPTS -->
+      <section class="tab-panel" id="tab-usage">
+        <div class="stats-row" id="usage-stats"></div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Spend by Model (+50% Audited Rates)</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Requests</th>
+                  <th>Input Tokens</th>
+                  <th>Output Tokens</th>
+                  <th>Estimated Cost (USD)</th>
+                </tr>
+              </thead>
+              <tbody id="usage-by-model"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Request &amp; Signed Receipt Log</h2>
+            <button class="btn btn-ghost btn-sm" id="btn-refresh-usage">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Model</th>
+                  <th>Surface</th>
+                  <th>Tokens (in / out)</th>
+                  <th>Cost</th>
+                  <th>Latency</th>
+                  <th>Receipt</th>
+                </tr>
+              </thead>
+              <tbody id="usage-records"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section class="tab-panel" id="tab-settings">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Adverserial AI API Key</h2>
+              <span class="badge" id="settings-key-badge">Not set</span>
+            </div>
+            <p class="muted-sm">Your key is verified live against <code>billing.adverserial.ai</code>, encrypted at rest with AES-256-GCM (mode 0600), and never sent to inference endpoints — only bounded Ed25519 entitlements cross the wire.</p>
+            <div class="form-stack">
+              <label class="field">
+                <span>Adverserial API Key</span>
+                <input type="password" id="input-api-key" placeholder="sk-…" autocomplete="off" />
+              </label>
+              <div class="btn-row">
+                <button class="btn btn-primary" id="btn-save-key">Verify &amp; Save Key</button>
+                <button class="btn btn-ghost" id="btn-clear-key">Remove Saved Key</button>
+              </div>
+              <div id="key-feedback" class="muted-sm"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Tunnel Listener &amp; Defaults</h2>
+            </div>
+            <div class="form-stack">
+              <label class="field">
+                <span>Default Confidential Model</span>
+                <select id="settings-default-model"></select>
+              </label>
+              <label class="field">
+                <span>Loopback Port (127.0.0.1 only)</span>
+                <input type="number" id="settings-port" min="1024" max="65535" value="8787" />
+              </label>
+              <div class="btn-row">
+                <button class="btn btn-primary" id="btn-save-settings">Save Settings</button>
+              </div>
+              <div id="settings-feedback" class="muted-sm"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Receipt Drawer Modal -->
+  <div class="modal-backdrop hidden" id="receipt-modal">
+    <div class="modal">
+      <div class="card-head">
+        <h2>Cryptographic Inference Receipt</h2>
+        <button class="btn btn-ghost btn-sm" id="btn-close-receipt">Close</button>
+      </div>
+      <pre id="receipt-body" class="code-block"></pre>
+    </div>
+  </div>
+
+  <!-- Local API Examples Modal -->
+  <div class="modal-backdrop hidden" id="examples-modal">
+    <div class="modal">
+      <div class="card-head">
+        <h2>Local API Usage Examples</h2>
+        <button class="btn btn-ghost btn-sm" id="btn-close-examples">Close</button>
+      </div>
+      <p class="muted-sm">Point any OpenAI- or Anthropic-compatible SDK or CLI at ACK Tunnel. Every request is TLS-SPKI pinned, HPKE/EHBP encrypted, and receipt-verified.</p>
+      <pre id="examples-body" class="code-block"></pre>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
