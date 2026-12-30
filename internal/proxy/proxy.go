@@ -23,22 +23,24 @@ import (
 )
 
 type Server struct {
-	mu      sync.RWMutex
-	store   *vault.Store
-	ledger  *usage.Ledger
-	models  []catalog.Model
-	proof   *attest.Proof
-	httpSrv *http.Server
-	ln      net.Listener
-	running bool
-	origin  string
+	mu        sync.RWMutex
+	store     *vault.Store
+	ledger    *usage.Ledger
+	models    []catalog.Model
+	proof     *attest.Proof
+	httpSrv   *http.Server
+	ln        net.Listener
+	running   bool
+	origin    string
+	cacheSalt string
 }
 
 func New(store *vault.Store, ledger *usage.Ledger) *Server {
 	return &Server{
-		store:  store,
-		ledger: ledger,
-		models: catalog.CanonicalModels(),
+		store:     store,
+		ledger:    ledger,
+		models:    catalog.CanonicalModels(),
+		cacheSalt: randomHex(32), // 64 hex chars; isolates prefix cache per tunnel process
 	}
 }
 
@@ -199,7 +201,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch path {
-	case "/v1/chat/completions":
+	case "/v1/chat/completions", "/chat/completions":
 		s.handleChatCompletions(w, r)
 	case "/v1/messages":
 		s.handleAnthropicMessages(w, r)
@@ -226,21 +228,98 @@ func (s *Server) resolveAPIKey(r *http.Request) (string, vault.Config, error) {
 		provided = xk
 	}
 
-	// Accept either the tunnel's local token (mapped to the encrypted vault key)
-	// or a direct Adverserial API key supplied by the local caller.
-	if cfg.LocalToken != "" && provided != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(cfg.LocalToken)) == 1 {
+	// 1. Local tunnel token (ackt_...) must match the configured token.
+	if strings.HasPrefix(provided, "ackt_") {
+		if cfg.LocalToken == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(cfg.LocalToken)) != 1 {
+			return "", cfg, errors.New("unauthorized local tunnel token")
+		}
 		if storedKey == "" {
-			return "", cfg, errors.New("no Adverserial AI API key saved in ACK Tunnel — add your key in Settings")
+			return "", cfg, errors.New("no Adverserial AI API key saved in ACK Tunnel — run 'ack-tunnel key set sk-...' or add your key in Settings")
 		}
 		return storedKey, cfg, nil
 	}
-	if storedKey != "" && (provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(storedKey)) == 1) {
-		return storedKey, cfg, nil
-	}
-	if provided != "" && !strings.HasPrefix(provided, "ackt_") {
+	// 2. Direct Adverserial AI platform API key (sk-...) supplied by caller.
+	if strings.HasPrefix(provided, "sk-") {
 		return provided, cfg, nil
 	}
-	return "", cfg, errors.New("unauthorized local tunnel token or missing Adverserial AI API key")
+	// 3. Empty auth header or OpenAI-compatible placeholder (e.g. "local", "none", "dummy"):
+	//    inject the encrypted vault key if configured.
+	if storedKey != "" {
+		return storedKey, cfg, nil
+	}
+	return "", cfg, errors.New("missing Adverserial AI API key — run 'ack-tunnel key set sk-...' or add your key in ACK Tunnel Settings")
+}
+
+func clampOutputTokens(requested, modelMax int) int {
+	if modelMax <= 0 {
+		modelMax = 65536
+	}
+	if requested <= 0 {
+		requested = 8192
+	}
+	if requested > modelMax {
+		return modelMax
+	}
+	return requested
+}
+
+func isValidCacheSalt(v any) bool {
+	s, ok := v.(string)
+	if !ok || len(s) < 32 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !isAlnum {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) prepareChatPayload(payload map[string]any, model catalog.Model, streaming bool) int {
+	payload["model"] = model.ID
+	maxOut := clampOutputTokens(extractMaxTokens(payload, 8192), model.MaxOutputLength)
+	delete(payload, "max_completion_tokens")
+	delete(payload, "max_output_tokens")
+	delete(payload, "extra_key")
+	payload["max_tokens"] = maxOut
+	if !isValidCacheSalt(payload["cache_salt"]) && s.cacheSalt != "" {
+		payload["cache_salt"] = s.cacheSalt
+	}
+	if streaming {
+		payload["stream"] = true
+		payload["stream_options"] = map[string]any{"include_usage": true}
+	}
+	return maxOut
+}
+
+func httpErrorInfo(err error) (int, string, string) {
+	var he *confidential.HTTPError
+	if errors.As(err, &he) && he.StatusCode >= 400 && he.StatusCode < 600 {
+		code := he.Code
+		if code == "" {
+			code = "confidential_inference_error"
+		}
+		return he.StatusCode, code, he.Message
+	}
+	return http.StatusBadGateway, "confidential_inference_error", err.Error()
+}
+
+func anthropicErrorType(status int) string {
+	switch status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+		return "invalid_request_error"
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return "authentication_error"
+	case http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case http.StatusServiceUnavailable:
+		return "overloaded_error"
+	default:
+		return "api_error"
+	}
 }
 
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -274,21 +353,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "unsupported_model", err.Error())
 		return
 	}
-	payload["model"] = model.ID
 	streaming, _ := payload["stream"].(bool)
-	maxOut := extractMaxTokens(payload, 8192)
-	delete(payload, "max_completion_tokens")
-	payload["max_tokens"] = maxOut
-	if streaming {
-		payload["stream_options"] = map[string]any{"include_usage": true}
-	}
-	outBody, _ := json.Marshal(payload)
+	maxOut := s.prepareChatPayload(payload, model, streaming)
 
 	if !streaming {
-		res, ierr := confidential.ExecuteEncryptedJSON(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, outBody, maxOut)
+		res, ierr := confidential.ExecuteEncryptedJSON(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, payload, maxOut)
 		if ierr != nil {
 			s.recordError(model.ID, "/v1/chat/completions", started, proof, ierr)
-			writeErr(w, http.StatusBadGateway, "confidential_inference_error", ierr.Error())
+			status, code, msg := httpErrorInfo(ierr)
+			writeErr(w, status, code, msg)
 			return
 		}
 		s.recordSuccess(model.ID, "/v1/chat/completions", started, proof, res)
@@ -302,12 +375,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Accel-Buffering", "no")
 	flusher, _ := w.(http.Flusher)
+	streamStarted := false
+	onStart := func() {
+		streamStarted = true
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
 
-	res, ierr := confidential.StreamEncryptedSSE(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, outBody, maxOut, func(dataLine string) error {
+	res, ierr := confidential.StreamEncryptedSSE(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, payload, maxOut, onStart, func(dataLine string) error {
 		_, werr := fmt.Fprintf(w, "data: %s\n\n", dataLine)
 		if flusher != nil {
 			flusher.Flush()
@@ -316,6 +397,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	})
 	if ierr != nil {
 		s.recordError(model.ID, "/v1/chat/completions", started, proof, ierr)
+		if !streamStarted {
+			status, code, msg := httpErrorInfo(ierr)
+			writeErr(w, status, code, msg)
+			return
+		}
 		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", mustJSON(map[string]any{"error": map[string]any{"message": ierr.Error()}}))
 		if flusher != nil {
 			flusher.Flush()
@@ -361,15 +447,18 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	streaming, _ := anth["stream"].(bool)
-	maxOut := extractMaxTokens(anth, 8192)
+	maxOut := clampOutputTokens(extractMaxTokens(anth, 8192), model.MaxOutputLength)
 	chatReq := anthropicToOpenAI(anth, model.ID, maxOut, streaming)
-	chatBytes, _ := json.Marshal(chatReq)
+	if s.cacheSalt != "" {
+		chatReq["cache_salt"] = s.cacheSalt
+	}
 
 	if !streaming {
-		res, ierr := confidential.ExecuteEncryptedJSON(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, chatBytes, maxOut)
+		res, ierr := confidential.ExecuteEncryptedJSON(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, chatReq, maxOut)
 		if ierr != nil {
 			s.recordError(model.ID, "/v1/messages", started, proof, ierr)
-			writeAnthropicErr(w, http.StatusBadGateway, "api_error", ierr.Error())
+			status, _, msg := httpErrorInfo(ierr)
+			writeAnthropicErr(w, status, anthropicErrorType(status), msg)
 			return
 		}
 		s.recordSuccess(model.ID, "/v1/messages", started, proof, res)
@@ -377,20 +466,24 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Accel-Buffering", "no")
 	flusher, _ := w.(http.Flusher)
-
 	msgID := "msg_" + randomHex(12)
-	writeSSEEvent(w, flusher, "message_start", map[string]any{
-		"type": "message_start",
-		"message": map[string]any{
-			"id": msgID, "type": "message", "role": "assistant", "model": model.ID,
-			"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
-			"usage": map[string]any{"input_tokens": 0, "output_tokens": 0},
-		},
-	})
+	streamStarted := false
+	onStart := func() {
+		streamStarted = true
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		writeSSEEvent(w, flusher, "message_start", map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"id": msgID, "type": "message", "role": "assistant", "model": model.ID,
+				"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
+				"usage": map[string]any{"input_tokens": 0, "output_tokens": 0},
+			},
+		})
+	}
 
 	nextIdx := 0
 	openKind := ""
@@ -434,7 +527,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	tools := map[int]*toolAcc{}
 	finishReason := ""
 
-	res, ierr := confidential.StreamEncryptedSSE(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, chatBytes, maxOut, func(dataLine string) error {
+	res, ierr := confidential.StreamEncryptedSSE(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, chatReq, maxOut, onStart, func(dataLine string) error {
 		var chunk map[string]any
 		if json.Unmarshal([]byte(dataLine), &chunk) != nil {
 			return nil
@@ -498,6 +591,11 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	})
 	if ierr != nil {
 		s.recordError(model.ID, "/v1/messages", started, proof, ierr)
+		if !streamStarted {
+			status, _, msg := httpErrorInfo(ierr)
+			writeAnthropicErr(w, status, anthropicErrorType(status), msg)
+			return
+		}
 		writeSSEEvent(w, flusher, "error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": ierr.Error()}})
 		return
 	}
@@ -563,15 +661,18 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	streaming, _ := req["stream"].(bool)
-	maxOut := extractMaxTokens(req, 8192)
+	maxOut := clampOutputTokens(extractMaxTokens(req, 8192), model.MaxOutputLength)
 	chatReq := responsesToOpenAI(req, model.ID, maxOut, streaming)
-	chatBytes, _ := json.Marshal(chatReq)
+	if s.cacheSalt != "" {
+		chatReq["cache_salt"] = s.cacheSalt
+	}
 
 	if !streaming {
-		res, ierr := confidential.ExecuteEncryptedJSON(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, chatBytes, maxOut)
+		res, ierr := confidential.ExecuteEncryptedJSON(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, chatReq, maxOut)
 		if ierr != nil {
 			s.recordError(model.ID, "/v1/responses", started, proof, ierr)
-			writeErr(w, http.StatusBadGateway, "confidential_inference_error", ierr.Error())
+			status, code, msg := httpErrorInfo(ierr)
+			writeErr(w, status, code, msg)
 			return
 		}
 		s.recordSuccess(model.ID, "/v1/responses", started, proof, res)
@@ -579,22 +680,27 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
 	flusher, _ := w.(http.Flusher)
-
 	rid := "resp_" + randomHex(12)
 	itemID := "msg_" + randomHex(12)
-	writeSSEEvent(w, flusher, "response.created", map[string]any{
-		"type": "response.created",
-		"response": map[string]any{
-			"id": rid, "object": "response", "status": "in_progress", "model": model.ID, "output": []any{},
-		},
-	})
+	streamStarted := false
+	onStart := func() {
+		streamStarted = true
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		writeSSEEvent(w, flusher, "response.created", map[string]any{
+			"type": "response.created",
+			"response": map[string]any{
+				"id": rid, "object": "response", "status": "in_progress", "model": model.ID, "output": []any{},
+			},
+		})
+	}
 	var fullText strings.Builder
 	textStarted := false
 
-	res, ierr := confidential.StreamEncryptedSSE(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, chatBytes, maxOut, func(dataLine string) error {
+	res, ierr := confidential.StreamEncryptedSSE(r.Context(), proof, cfg.APIBaseURL, cfg.BillingURL, apiKey, model.ID, chatReq, maxOut, onStart, func(dataLine string) error {
 		var chunk map[string]any
 		if json.Unmarshal([]byte(dataLine), &chunk) != nil {
 			return nil
@@ -626,6 +732,11 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	})
 	if ierr != nil {
 		s.recordError(model.ID, "/v1/responses", started, proof, ierr)
+		if !streamStarted {
+			status, code, msg := httpErrorInfo(ierr)
+			writeErr(w, status, code, msg)
+			return
+		}
 		writeSSEEvent(w, flusher, "response.failed", map[string]any{
 			"type": "response.failed", "response": map[string]any{"id": rid, "status": "failed", "error": map[string]any{"message": ierr.Error()}},
 		})

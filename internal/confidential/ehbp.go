@@ -28,11 +28,29 @@ import (
 )
 
 const (
-	EncapsulatedKeyHeader = "Ehbp-Encapsulated-Key"
-	ResponseNonceHeader   = "Ehbp-Response-Nonce"
-	hpkeRequestInfo       = "ehbp request"
-	hpkeExportLabel       = "ehbp response"
+	EncapsulatedKeyHeader     = "Ehbp-Encapsulated-Key"
+	ResponseNonceHeader       = "Ehbp-Response-Nonce"
+	hpkeRequestInfo           = "ehbp request"
+	hpkeExportLabel           = "ehbp response"
+	MaxConfidentialInputBytes = 6 * 1024 * 1024 // matches billing.adverserial.ai 6 MiB entitlement bound
 )
+
+// HTTPError carries an upstream HTTP status code and error category so the local
+// proxy can propagate exact status codes (400/401/402/413/429/502/503) to callers.
+type HTTPError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *HTTPError) Error() string {
+	return e.Message
+}
+
+// testRootCAs is strictly nil in production builds; tests within package confidential
+// may populate it to trust an ephemeral httptest.NewTLSServer certificate while still
+// exercising full TLS 1.3 + VerifyPeerCertificate SPKI pinning.
+var testRootCAs *x509.CertPool
 
 // UnmarshalEHBPX25519Key extracts the 32-byte X25519 public key from either a
 // base64url-encoded EHBP OHTTP key_config or raw 32-byte key.
@@ -170,6 +188,7 @@ func NewPinnedHTTPClient(expectedSPKI string) *http.Client {
 		Proxy: nil, // Never route confidential enclave traffic through ambient HTTP proxies.
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS13,
+			RootCAs:    testRootCAs,
 			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 				if expectedSPKI == "" {
 					return nil
@@ -225,6 +244,9 @@ func MintEntitlement(ctx context.Context, billingURL, apiKey, modelID, spkiSHA25
 	})
 	client := &http.Client{
 		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: testRootCAs},
+		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -238,18 +260,123 @@ func MintEntitlement(ctx context.Context, billingURL, apiKey, modelID, spkiSHA25
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("billing entitlement request failed: %w", err)
+		return nil, &HTTPError{
+			StatusCode: http.StatusBadGateway,
+			Code:       "billing_unreachable",
+			Message:    fmt.Sprintf("billing entitlement request failed: %v", err),
+		}
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("billing rejected entitlement (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		status := resp.StatusCode
+		if status < 400 || status >= 600 {
+			status = http.StatusBadGateway
+		}
+		return nil, &HTTPError{
+			StatusCode: status,
+			Code:       "billing_rejected",
+			Message:    fmt.Sprintf("billing rejected entitlement (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw))),
+		}
 	}
 	var grant EntitlementGrant
 	if err := json.Unmarshal(raw, &grant); err != nil || grant.Entitlement == "" {
-		return nil, errors.New("billing returned an invalid entitlement")
+		return nil, &HTTPError{
+			StatusCode: http.StatusBadGateway,
+			Code:       "invalid_entitlement",
+			Message:    "billing returned an invalid entitlement",
+		}
 	}
 	return &grant, nil
+}
+
+// ReleaseEntitlement best-effort releases a billing reservation when a request
+// provably fails before inference starts at the enclave. Billing independently
+// refuses release once the enclave has marked a reservation started.
+func ReleaseEntitlement(billingURL, apiKey, entitlement string) {
+	if billingURL == "" || apiKey == "" || entitlement == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	body, _ := json.Marshal(map[string]string{"entitlement": entitlement})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(billingURL, "/")+"/cc/entitlements/release", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: testRootCAs},
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+}
+
+func isPreDispatchReject(statusCode int) bool {
+	switch statusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusRequestEntityTooLarge, http.StatusServiceUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// prepareEntitledBody serializes the request payload, verifies it fits within
+// billing's 6 MiB entitlement bound, mints a bounded entitlement, and clamps
+// payload["max_tokens"] to grant.MaxOutputTokens if billing scaled it down.
+func prepareEntitledBody(
+	ctx context.Context,
+	billingURL, apiKey, modelID, spkiSHA256 string,
+	payload map[string]any,
+	maxOutputTokens int,
+) ([]byte, *EntitlementGrant, error) {
+	work := make(map[string]any, len(payload)+1)
+	for k, v := range payload {
+		work[k] = v
+	}
+	work["max_tokens"] = maxOutputTokens
+	reqBody, err := json.Marshal(work)
+	if err != nil {
+		return nil, nil, &HTTPError{
+			StatusCode: http.StatusBadRequest,
+			Code:       "invalid_json",
+			Message:    fmt.Sprintf("failed to marshal request payload: %v", err),
+		}
+	}
+	if len(reqBody) > MaxConfidentialInputBytes {
+		return nil, nil, &HTTPError{
+			StatusCode: http.StatusRequestEntityTooLarge,
+			Code:       "request_too_large",
+			Message:    fmt.Sprintf("request body (%d bytes) exceeds confidential input limit (%d bytes)", len(reqBody), MaxConfidentialInputBytes),
+		}
+	}
+	grant, err := MintEntitlement(ctx, billingURL, apiKey, modelID, spkiSHA256, len(reqBody), maxOutputTokens)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Billing may clamp max_output_tokens down to the account's remaining
+	// balance/allowance. attest-proxy rejects with HTTP 401 if max_tokens in
+	// the encrypted body exceeds the signed entitlement bound, so clamp here.
+	if grant.MaxOutputTokens > 0 && grant.MaxOutputTokens < maxOutputTokens {
+		work["max_tokens"] = grant.MaxOutputTokens
+		clampedBody, merr := json.Marshal(work)
+		if merr != nil {
+			ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
+			return nil, nil, merr
+		}
+		reqBody = clampedBody
+	}
+	return reqBody, grant, nil
 }
 
 // InferenceResult returns the decrypted completion body (or streamed chunks) along
@@ -271,14 +398,14 @@ func ExecuteEncryptedJSON(
 	ctx context.Context,
 	proof *attest.Proof,
 	apiBaseURL, billingURL, apiKey, modelID string,
-	reqBody []byte,
+	payload map[string]any,
 	maxOutputTokens int,
 ) (*InferenceResult, error) {
 	pubKey, err := UnmarshalEHBPX25519Key(proof.EHBPKeyBase64)
 	if err != nil {
 		return nil, err
 	}
-	grant, err := MintEntitlement(ctx, billingURL, apiKey, modelID, proof.TLSSPKISHA256, len(reqBody), maxOutputTokens)
+	reqBody, grant, err := prepareEntitledBody(ctx, billingURL, apiKey, modelID, proof.TLSSPKISHA256, payload, maxOutputTokens)
 	if err != nil {
 		return nil, err
 	}
@@ -288,6 +415,7 @@ func ExecuteEncryptedJSON(
 
 	framed, ehbpSess, err := EncryptRequestBody(pubKey, reqBody)
 	if err != nil {
+		ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
 		return nil, err
 	}
 	client := NewPinnedHTTPClient(proof.TLSSPKISHA256)
@@ -295,6 +423,7 @@ func ExecuteEncryptedJSON(
 	// Use io.NopCloser so Go uses chunked transfer-encoding (required by EHBP spec).
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, io.NopCloser(bytes.NewReader(framed)))
 	if err != nil {
+		ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
 		return nil, err
 	}
 	req.ContentLength = -1
@@ -306,14 +435,26 @@ func ExecuteEncryptedJSON(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("confidential inference request failed: %w", err)
+		ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
+		return nil, &HTTPError{
+			StatusCode: http.StatusBadGateway,
+			Code:       "enclave_unreachable",
+			Message:    fmt.Sprintf("confidential inference request failed: %v", err),
+		}
 	}
 	defer resp.Body.Close()
 
 	respNonce := resp.Header.Get(ResponseNonceHeader)
 	if resp.StatusCode != http.StatusOK && respNonce == "" {
+		if isPreDispatchReject(resp.StatusCode) {
+			ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
+		}
 		errRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
-		return nil, fmt.Errorf("enclave returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errRaw)))
+		return nil, &HTTPError{
+			StatusCode: resp.StatusCode,
+			Code:       "enclave_error",
+			Message:    fmt.Sprintf("enclave returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errRaw))),
+		}
 	}
 	dec, err := NewResponseDecryptor(ehbpSess, respNonce)
 	if err != nil {
@@ -331,11 +472,25 @@ func ExecuteEncryptedJSON(
 		plain.Write(chunk)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("enclave returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(plain.String()))
+		if isPreDispatchReject(resp.StatusCode) {
+			ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
+		}
+		return nil, &HTTPError{
+			StatusCode: resp.StatusCode,
+			Code:       "enclave_error",
+			Message:    fmt.Sprintf("enclave returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(plain.String())),
+		}
 	}
 
 	receipt := strings.TrimSpace(resp.Header.Get("X-Adverserial-Receipt"))
 	verified, claims := verifyInferenceReceipt(receipt, proof, nonce)
+	if !verified {
+		return nil, &HTTPError{
+			StatusCode: http.StatusBadGateway,
+			Code:       "receipt_verification_failed",
+			Message:    "enclave response failed ES256 receipt verification",
+		}
+	}
 	inTok, outTok, cacheTok := extractUsageFromJSON(plain.Bytes())
 	return &InferenceResult{
 		Body:            plain.Bytes(),
@@ -350,21 +505,23 @@ func ExecuteEncryptedJSON(
 }
 
 // StreamEncryptedSSE streams an EHBP-encrypted SSE response from api.adverserial.ai,
-// invoking onData for every raw OpenAI SSE data payload (excluding the terminal
-// adverserial_receipt event, which is verified and returned).
+// calling onStreamStart once the enclave confirms HTTP 200 (before any SSE chunk),
+// and invoking onData for every raw OpenAI SSE data payload (excluding the terminal
+// adverserial_receipt event, which is verified fail-closed and returned).
 func StreamEncryptedSSE(
 	ctx context.Context,
 	proof *attest.Proof,
 	apiBaseURL, billingURL, apiKey, modelID string,
-	reqBody []byte,
+	payload map[string]any,
 	maxOutputTokens int,
+	onStreamStart func(),
 	onData func(dataLine string) error,
 ) (*InferenceResult, error) {
 	pubKey, err := UnmarshalEHBPX25519Key(proof.EHBPKeyBase64)
 	if err != nil {
 		return nil, err
 	}
-	grant, err := MintEntitlement(ctx, billingURL, apiKey, modelID, proof.TLSSPKISHA256, len(reqBody), maxOutputTokens)
+	reqBody, grant, err := prepareEntitledBody(ctx, billingURL, apiKey, modelID, proof.TLSSPKISHA256, payload, maxOutputTokens)
 	if err != nil {
 		return nil, err
 	}
@@ -374,12 +531,14 @@ func StreamEncryptedSSE(
 
 	framed, ehbpSess, err := EncryptRequestBody(pubKey, reqBody)
 	if err != nil {
+		ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
 		return nil, err
 	}
 	client := NewPinnedHTTPClient(proof.TLSSPKISHA256)
 	url := strings.TrimRight(apiBaseURL, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, io.NopCloser(bytes.NewReader(framed)))
 	if err != nil {
+		ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
 		return nil, err
 	}
 	req.ContentLength = -1
@@ -391,18 +550,61 @@ func StreamEncryptedSSE(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("confidential stream request failed: %w", err)
+		ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
+		return nil, &HTTPError{
+			StatusCode: http.StatusBadGateway,
+			Code:       "enclave_unreachable",
+			Message:    fmt.Sprintf("confidential stream request failed: %v", err),
+		}
 	}
 	defer resp.Body.Close()
 
 	respNonce := resp.Header.Get(ResponseNonceHeader)
 	if resp.StatusCode != http.StatusOK && respNonce == "" {
+		if isPreDispatchReject(resp.StatusCode) {
+			ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
+		}
 		errRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
-		return nil, fmt.Errorf("enclave returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errRaw)))
+		return nil, &HTTPError{
+			StatusCode: resp.StatusCode,
+			Code:       "enclave_error",
+			Message:    fmt.Sprintf("enclave returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errRaw))),
+		}
 	}
 	dec, err := NewResponseDecryptor(ehbpSess, respNonce)
 	if err != nil {
 		return nil, err
+	}
+	// If the enclave returned an EHBP-encrypted non-200 error body, decrypt and
+	// surface it as an HTTP error instead of silently returning an empty SSE stream.
+	if resp.StatusCode != http.StatusOK {
+		if isPreDispatchReject(resp.StatusCode) {
+			ReleaseEntitlement(billingURL, apiKey, grant.Entitlement)
+		}
+		var errPlain bytes.Buffer
+		for {
+			chunk, cerr := dec.NextChunk(resp.Body)
+			if errors.Is(cerr, io.EOF) {
+				break
+			}
+			if cerr != nil {
+				return nil, &HTTPError{
+					StatusCode: resp.StatusCode,
+					Code:       "enclave_error",
+					Message:    fmt.Sprintf("enclave returned HTTP %d (failed to decrypt error body: %v)", resp.StatusCode, cerr),
+				}
+			}
+			errPlain.Write(chunk)
+		}
+		return nil, &HTTPError{
+			StatusCode: resp.StatusCode,
+			Code:       "enclave_error",
+			Message:    fmt.Sprintf("enclave returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(errPlain.String())),
+		}
+	}
+
+	if onStreamStart != nil {
+		onStreamStart()
 	}
 
 	receipt := strings.TrimSpace(resp.Header.Get("X-Adverserial-Receipt"))
@@ -458,6 +660,13 @@ func StreamEncryptedSSE(
 	}
 
 	verified, claims := verifyInferenceReceipt(receipt, proof, nonce)
+	if !verified {
+		return nil, &HTTPError{
+			StatusCode: http.StatusBadGateway,
+			Code:       "receipt_verification_failed",
+			Message:    "confidential stream ended without a verified ES256 receipt",
+		}
+	}
 	return &InferenceResult{
 		Receipt:         receipt,
 		ReceiptVerified: verified,

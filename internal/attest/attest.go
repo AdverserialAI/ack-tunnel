@@ -87,7 +87,15 @@ type PolicyDoc struct {
 // verify.adverserial.ai and api.adverserial.ai, returning the 6 structured checks
 // plus the pinned TLS SPKI, EHBP public key, and ES256 receipt verification key.
 func Verify(ctx context.Context, apiBaseURL, policyURL, watchdogURL string) (*Proof, error) {
-	httpClient := &http.Client{Timeout: 15 * time.Second}
+	return VerifyWithClient(ctx, &http.Client{Timeout: 15 * time.Second}, apiBaseURL, policyURL, watchdogURL)
+}
+
+// VerifyWithClient performs Verify using a caller-supplied HTTP client (used by tests
+// and custom transports).
+func VerifyWithClient(ctx context.Context, httpClient *http.Client, apiBaseURL, policyURL, watchdogURL string) (*Proof, error) {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
 	endpointOrigin := strings.TrimSuffix(strings.TrimRight(apiBaseURL, "/"), "/v1")
 	proof := &Proof{
 		Endpoint:  endpointOrigin,
@@ -183,90 +191,106 @@ func Verify(ctx context.Context, apiBaseURL, policyURL, watchdogURL string) (*Pr
 		proof.AttestationStateDigest = stateDigest
 	}
 
-	// Verify canonical evidence digest matches receipt claim
+	// Verify canonical evidence digest matches receipt claim (fail closed if missing or mismatched)
+	if proof.EvidenceSHA256 == "" {
+		proof.Error = "Attestation receipt missing evidence_sha256 claim"
+		proof.Checks = append(proof.Checks, Check{ID: "id-2", Title: "Session binding", Status: "fail", Detail: proof.Error})
+		return proof, errors.New(proof.Error)
+	}
 	canonEvidence, err := CanonicalJSON(attPayload.Evidence)
-	if err == nil && proof.EvidenceSHA256 != "" {
-		evSum := sha256.Sum256(canonEvidence)
-		computed := "sha256:" + base64.RawURLEncoding.EncodeToString(evSum[:])
-		if computed != proof.EvidenceSHA256 {
-			// Also allow hex encoding if used
-			computedHex := "sha256:" + hex.EncodeToString(evSum[:])
-			if computedHex != proof.EvidenceSHA256 {
-				proof.Error = "Evidence digest mismatch against signed receipt"
-				proof.Checks = append(proof.Checks, Check{ID: "id-2", Title: "Session binding", Status: "fail", Detail: proof.Error})
-				return proof, errors.New(proof.Error)
-			}
-		}
+	if err != nil {
+		proof.Error = fmt.Sprintf("Failed to canonicalize attestation evidence: %v", err)
+		proof.Checks = append(proof.Checks, Check{ID: "id-2", Title: "Session binding", Status: "fail", Detail: proof.Error})
+		return proof, err
+	}
+	evSum := sha256.Sum256(canonEvidence)
+	computed := "sha256:" + base64.RawURLEncoding.EncodeToString(evSum[:])
+	computedHex := "sha256:" + hex.EncodeToString(evSum[:])
+	if computed != proof.EvidenceSHA256 && computedHex != proof.EvidenceSHA256 {
+		proof.Error = "Evidence digest mismatch against signed receipt"
+		proof.Checks = append(proof.Checks, Check{ID: "id-2", Title: "Session binding", Status: "fail", Detail: proof.Error})
+		return proof, errors.New(proof.Error)
 	}
 
-	// Extract workload, TLS SPKI, EHBP key, TDX compose/app/os, and GPU NRAS evidence
+	// Reject synthetic development evidence and check evidence-level nonce binding
 	ev := attPayload.Evidence
-	tlsSPKI, _ := ev["tls_spki_sha256"].(string)
-	if tlsSPKI == "" {
-		tlsSPKI = pol.TLSSPKISHA256
+	if devFlag, ok := ev["dev"].(bool); ok && devFlag {
+		proof.Error = "Attestation evidence carries dev=true flag; refusing in production mode"
+		proof.Checks = failedChecks("Development evidence rejected", proof.Error)
+		return proof, errors.New(proof.Error)
 	}
-	proof.TLSSPKISHA256 = tlsSPKI
+	if evNonce, ok := ev["nonce"].(string); ok && evNonce != "" && evNonce != nonce {
+		proof.Error = "Evidence nonce mismatch against fresh client nonce"
+		proof.Checks = append(proof.Checks, Check{ID: "id-2", Title: "Session binding", Status: "fail", Detail: proof.Error})
+		return proof, errors.New(proof.Error)
+	}
 
-	if ehbp, ok := ev["ehbp_public_key"].(string); ok {
-		proof.EHBPKeyBase64 = ehbp
+	// Extract TLS SPKI, EHBP key, workload metadata, TDX event log, and GPU NRAS evidence
+	// strictly from live signed evidence (never silently falling back to policy values).
+	tlsSPKI, _ := ev["tls_spki_sha256"].(string)
+	proof.TLSSPKISHA256 = strings.TrimSpace(tlsSPKI)
+
+	if ehbp, ok := ev["ehbp_public_key"].(string); ok && strings.TrimSpace(ehbp) != "" {
+		proof.EHBPKeyBase64 = strings.TrimSpace(ehbp)
 	} else if ehbpObj, ok := ev["ehbp"].(map[string]any); ok {
-		if k, ok := ehbpObj["key_config"].(string); ok && k != "" {
-			proof.EHBPKeyBase64 = k
-		} else if k, ok := ehbpObj["public_key"].(string); ok {
-			proof.EHBPKeyBase64 = k
+		if k, ok := ehbpObj["key_config"].(string); ok && strings.TrimSpace(k) != "" {
+			proof.EHBPKeyBase64 = strings.TrimSpace(k)
+		} else if k, ok := ehbpObj["public_key"].(string); ok && strings.TrimSpace(k) != "" {
+			proof.EHBPKeyBase64 = strings.TrimSpace(k)
 		}
 	}
 
+	workloadComposeDigest := ""
 	workload, _ := ev["workload"].(map[string]any)
 	if workload != nil {
 		if pv, ok := workload["proxy_version"].(string); ok {
-			proof.ProxyVersion = pv
+			proof.ProxyVersion = strings.TrimSpace(pv)
+		}
+		if cd, ok := workload["compose_digest"].(string); ok {
+			workloadComposeDigest = strings.TrimSpace(cd)
 		}
 	}
-	if proof.ProxyVersion == "" {
-		proof.ProxyVersion = pol.ProxyVersion
-	}
 
-	// Inspect TDX event log for compose_hash, app_id, os_image_hash
-	if evLog, ok := ev["tdx_event_log"].([]any); ok {
-		for _, item := range evLog {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			evt, _ := m["event"].(string)
-			payload, _ := m["event_payload"].(string)
-			switch evt {
-			case "compose-hash":
-				proof.ComposeHash = payload
-			case "app-id":
-				proof.AppID = payload
-			case "os-image-hash":
-				proof.OSImageHash = payload
-			}
+	// Parse TDX event log whether returned as a JSON-encoded string (production attest-proxy)
+	// or a JSON array.
+	var evLog []any
+	switch rawLog := ev["tdx_event_log"].(type) {
+	case string:
+		trimmed := strings.TrimSpace(rawLog)
+		if trimmed != "" {
+			_ = json.Unmarshal([]byte(trimmed), &evLog)
+		}
+	case []any:
+		evLog = rawLog
+	}
+	for _, item := range evLog {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		evt, _ := m["event"].(string)
+		payload, _ := m["event_payload"].(string)
+		switch evt {
+		case "compose-hash":
+			proof.ComposeHash = strings.TrimSpace(payload)
+		case "app-id":
+			proof.AppID = strings.TrimSpace(payload)
+		case "os-image-hash":
+			proof.OSImageHash = strings.TrimSpace(payload)
 		}
 	}
-	if proof.ComposeHash == "" {
-		proof.ComposeHash = pol.TDX.ComposeHash
-	}
-	if proof.AppID == "" {
-		proof.AppID = pol.TDX.AppID
-	}
-	if proof.OSImageHash == "" {
-		proof.OSImageHash = pol.TDX.OSImageHash
-	}
 
-	// GPU NRAS evidence check
+	// GPU NRAS evidence check (including stale flag and gpus_attested count)
+	gpuStale, _ := ev["gpu_evidence_stale"].(bool)
 	if gpuEv, ok := ev["gpu_evidence"].(map[string]any); ok {
 		proof.GPUVerdict, _ = gpuEv["verdict"].(string)
-		if gpus, ok := gpuEv["devices"].([]any); ok {
+		if ga, ok := gpuEv["gpus_attested"].(float64); ok && int(ga) > 0 {
+			proof.GPUCount = int(ga)
+		} else if gpus, ok := gpuEv["devices"].([]any); ok {
 			proof.GPUCount = len(gpus)
 		} else if tokens, ok := gpuEv["tokens"].([]any); ok {
 			proof.GPUCount = len(tokens)
 		}
-	}
-	if proof.GPUCount == 0 && proof.GPUVerdict == "successful" {
-		proof.GPUCount = pol.AllowedRuntime.MinimumGPUCount
 	}
 
 	// Attested models allow-list
@@ -277,14 +301,30 @@ func Verify(ctx context.Context, apiBaseURL, policyURL, watchdogURL string) (*Pr
 			}
 		}
 	}
+	if len(proof.AttestedModels) == 0 && workload != nil {
+		if rawModels, ok := workload["attested_models"].([]any); ok {
+			for _, rm := range rawModels {
+				if s, ok := rm.(string); ok {
+					proof.AttestedModels = append(proof.AttestedModels, s)
+				}
+			}
+		}
+	}
 	if len(proof.AttestedModels) == 0 {
 		proof.AttestedModels = pol.AttestedModels
 	}
 
-	// Enforce policy pins
-	composeOK := pol.TDX.ComposeHash == "" || strings.EqualFold(proof.ComposeHash, pol.TDX.ComposeHash)
-	tlsOK := pol.TLSSPKISHA256 == "" || proof.TLSSPKISHA256 == pol.TLSSPKISHA256
-	gpuOK := proof.GPUVerdict == "successful"
+	// Enforce ALL policy pins fail-closed against live evidence (never compare policy to itself).
+	composeMatch := pol.TDX.ComposeHash == "" || (proof.ComposeHash != "" && strings.EqualFold(proof.ComposeHash, pol.TDX.ComposeHash))
+	appMatch := pol.TDX.AppID == "" || (proof.AppID != "" && strings.EqualFold(proof.AppID, pol.TDX.AppID))
+	osMatch := pol.TDX.OSImageHash == "" || (proof.OSImageHash != "" && strings.EqualFold(proof.OSImageHash, pol.TDX.OSImageHash))
+	deployDigestMatch := pol.DeploymentConfigurationDigest == "" || workloadComposeDigest == "" || strings.EqualFold(workloadComposeDigest, pol.DeploymentConfigurationDigest)
+	composeOK := composeMatch && appMatch && osMatch && deployDigestMatch
+
+	tlsOK := proof.TLSSPKISHA256 != "" && (pol.TLSSPKISHA256 == "" || proof.TLSSPKISHA256 == pol.TLSSPKISHA256)
+	ehbpOK := proof.EHBPKeyBase64 != ""
+	gpuCountOK := pol.AllowedRuntime.MinimumGPUCount <= 0 || proof.GPUCount >= pol.AllowedRuntime.MinimumGPUCount
+	gpuOK := proof.GPUVerdict == "successful" && !gpuStale && gpuCountOK
 
 	// Fetch live 24/7 Rekor Watchdog ledger (informational + verification boost)
 	wdStatus := "pass"
@@ -309,12 +349,29 @@ func Verify(ctx context.Context, apiBaseURL, policyURL, watchdogURL string) (*Pr
 		}
 	}
 
+	hwDetail := fmt.Sprintf("Intel TDX + NVIDIA CC GPU evidence %s (%dx GPUs, OS %s…)", proof.GPUVerdict, proof.GPUCount, shortStr(proof.OSImageHash, 14))
+	if gpuStale {
+		hwDetail = "GPU attestation evidence is marked stale"
+	} else if !gpuCountOK {
+		hwDetail = fmt.Sprintf("GPU count %d below policy minimum %d", proof.GPUCount, pol.AllowedRuntime.MinimumGPUCount)
+	}
+
+	keyDetail := fmt.Sprintf("Enclave-generated receipt key & EHBP receiver key pinned in policy (%s…)", shortStr(proof.PolicySHA256, 22))
+	if !ehbpOK {
+		keyDetail = "Attestation evidence missing EHBP X25519 receiver public key"
+	}
+
+	cfgDetail := fmt.Sprintf("Proxy %s · compose %s… · app %s…", proof.ProxyVersion, shortStr(proof.ComposeHash, 16), shortStr(proof.AppID, 14))
+	if !composeOK {
+		cfgDetail = fmt.Sprintf("TDX measurement mismatch (compose=%s app=%s os=%s)", shortStr(proof.ComposeHash, 12), shortStr(proof.AppID, 12), shortStr(proof.OSImageHash, 12))
+	}
+
 	proof.Checks = []Check{
 		{
 			ID:     "id-1",
 			Title:  "Hardware attestation",
 			Status: boolStatus(gpuOK),
-			Detail: fmt.Sprintf("Intel TDX + NVIDIA CC GPU evidence %s (%dx GPUs, OS %s…)", proof.GPUVerdict, proof.GPUCount, shortStr(proof.OSImageHash, 14)),
+			Detail: hwDetail,
 		},
 		{
 			ID:     "id-2",
@@ -325,14 +382,14 @@ func Verify(ctx context.Context, apiBaseURL, policyURL, watchdogURL string) (*Pr
 		{
 			ID:     "id-3",
 			Title:  "Enclave key custody",
-			Status: "pass",
-			Detail: fmt.Sprintf("Enclave-generated receipt key pinned in Sigstore-signed policy (%s…)", shortStr(proof.PolicySHA256, 22)),
+			Status: boolStatus(ehbpOK),
+			Detail: keyDetail,
 		},
 		{
 			ID:     "id-4",
 			Title:  "Measured configuration",
 			Status: boolStatus(composeOK),
-			Detail: fmt.Sprintf("Proxy %s · compose %s… · app %s…", proof.ProxyVersion, shortStr(proof.ComposeHash, 16), shortStr(proof.AppID, 14)),
+			Detail: cfgDetail,
 		},
 		{
 			ID:     "id-5",
@@ -348,7 +405,7 @@ func Verify(ctx context.Context, apiBaseURL, policyURL, watchdogURL string) (*Pr
 		},
 	}
 
-	if !composeOK || !tlsOK || !gpuOK {
+	if !composeOK || !tlsOK || !gpuOK || !ehbpOK {
 		proof.Verified = false
 		proof.Error = "Enclave measurements did not match the signed production policy"
 		return proof, errors.New(proof.Error)
